@@ -40,6 +40,16 @@ Then ask Claude Code to run a loop, or call one by name, such as `/kitaru-loop`.
 
 The worked examples use the support-desk-demo agent, cohort and evaluator IDs. Replace them with your own.
 
+## Tests
+
+`tests/test_evalve_loop.py` pins the decisions of the `evalve-loop` runner. Each test feeds the runner a fixed series of run results through a fake Kitaru CLI and checks the action it chooses next. Nothing calls a real server or a model.
+
+```bash
+python3 -B -m unittest discover -s tests
+```
+
+To check another copy of the runner against the same rules, point `EVALVE_LOOP_RUNNER` at its `loop.py`.
+
 ## Where the output goes
 
 `kitaru-loop` reads `kitaru-loop.json` in the project root and writes evidence to `sessions/kitaru-loop/` by default. Most Kitaru projects git-ignore `sessions/`, so the evidence stays on the machine that ran the loop unless you share it some other way.
