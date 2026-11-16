@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import difflib
+import sys
 import fcntl
 import hashlib
 import json
@@ -13,6 +15,8 @@ import re
 import subprocess
 import tempfile
 import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -47,6 +51,117 @@ def write_json(path: Path, value) -> None:
             temporary.unlink(missing_ok=True)
 
 
+class BackendError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def validate_backend_target(value: str | None) -> str:
+    if not isinstance(value, str) or any(ch.isspace() for ch in value):
+        raise SystemExit("Set server_url to the Evalve deployment's HTTPS origin.")
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError:
+        raise SystemExit("Set server_url to the Evalve deployment's HTTPS origin.") from None
+    loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    if (
+        not parsed.hostname or parsed.username is not None or parsed.password is not None
+        or parsed.path.rstrip("/") or parsed.query or parsed.fragment
+        or (parsed.scheme != "https" and not (parsed.scheme == "http" and loopback))
+    ):
+        raise SystemExit("Set server_url to the Evalve deployment's HTTPS origin.")
+    return value.rstrip("/")
+
+
+class BackendStore:
+    def __init__(self, server: str, slug: str):
+        self.server = validate_backend_target(server)
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) or len(slug) > 180:
+            raise SystemExit("Use the loop's slug, such as my-test-loop.")
+        self.path = f"/evalve/v1/loops/{slug}"
+        self.snapshot = None
+        self.token = None
+        self.server_time = None
+        if os.environ.get("KITARU_API_KEY") or os.environ.get("KITARU_API_TOKEN"):
+            if os.environ.get("KITARU_API_URL", "").rstrip("/") != self.server:
+                raise SystemExit("Bind the process credential to this server with KITARU_API_URL, or use kitaru login.")
+
+    def call(self, method: str, suffix="", body=None):
+        try:
+            from httpx import RequestError
+            from kitaru.client import KitaruAPIClient
+            from kitaru.client.exceptions import APIError, KitaruClientError
+        except ImportError:
+            raise SystemExit("Run this runner with the Python environment that has the Kitaru SDK installed.") from None
+
+        async def request():
+            async with KitaruAPIClient(base_url=self.server, timeout=15.0, retries=0) as client:
+                response = await client.request(method, self.path + suffix, json=body)
+                return response.json() if response.status_code != 204 else None
+
+        try:
+            return asyncio.run(request())
+        except APIError as exc:
+            hints = {
+                401: "Sign in to the selected Kitaru server and try again.",
+                403: "Only the starter can advance this loop.",
+                404: "The loop or backend route was not found.",
+                409: "The saved loop changed or another session is advancing it. Read the latest state before retrying.",
+                422: "The backend rejected the loop document.",
+            }
+            raise BackendError(exc.status_code, hints.get(exc.status_code, "The Evalve backend request failed.")) from None
+        except (KitaruClientError, RequestError, ValueError):
+            raise BackendError(0, "Could not confirm the Evalve backend response. Read the latest saved state before retrying.") from None
+
+    def load(self, *, refresh=False):
+        if self.snapshot is None or refresh:
+            try:
+                self.snapshot = self.call("GET")
+            except BackendError as exc:
+                if exc.status != 404:
+                    raise
+                self.snapshot = None
+        return self.snapshot
+
+    @contextmanager
+    def lease(self):
+        snapshot = self.load()
+        if snapshot is None:
+            raise SystemExit("Run preflight before starting the loop.")
+        if snapshot["document"]["state"]["preflight"]["server_url"].rstrip("/") != self.server:
+            raise BackendError(409, "Use the original server address to advance the restored loop.")
+        receipt = self.call("POST", "/lease")
+        self.token = receipt["token"]
+        self.server_time = datetime.fromisoformat(receipt["server_time"])
+        try:
+            self.load(refresh=True)
+            yield
+        finally:
+            try:
+                self.call("POST", "/lease/release", {"token": self.token})
+            except BackendError:
+                print("The loop lease could not be released and will expire automatically.", file=sys.stderr)
+            finally:
+                self.token = None
+                self.server_time = None
+
+    def now(self) -> datetime:
+        if self.server_time is None:
+            raise RuntimeError("A leased update is required.")
+        return self.server_time
+
+    def save(self, state: dict):
+        if self.token is None:
+            raise RuntimeError("A leased update is required.")
+        document = self.snapshot["document"] | {"state": state}
+        self.snapshot = self.call("PUT", body={
+            "token": self.token, "revision": self.snapshot["revision"], "document": document,
+        })
+        self.server_time = datetime.fromisoformat(self.snapshot["server_time"])
+
+
 def dollars(value) -> Decimal:
     try:
         result = Decimal(str(value))
@@ -65,7 +180,11 @@ def version_ref(ref: str) -> tuple[str, int]:
 
 
 def load_config(path: Path, project_root: Path | None = None) -> dict:
-    cfg = read_json(path)
+    return validate_config(read_json(path), path, project_root)
+
+
+def validate_config(cfg, path: Path, project_root: Path | None) -> dict:
+    cfg = dict(cfg)
     for key in ("name", "cohort_version_id", "evaluators", "tool_policy", "allowed_changes",
                 "required_consecutive_greens", "max_attempts", "budget_usd"):
         if key not in cfg:
@@ -136,7 +255,18 @@ def load_config(path: Path, project_root: Path | None = None) -> dict:
         raise SystemExit("Every replay tool policy must specify a type.")
     if cfg.get("baseline_estimate_usd") is not None:
         cfg["baseline_estimate_usd"] = str(dollars(cfg["baseline_estimate_usd"]))
-    cfg["_hash"] = digest(cfg)
+    if cfg.get("storage") == "backend":
+        validate_backend_target(cfg.get("server_url"))
+        # Only project-independent settings enter shared storage or its hash.
+        settings_fields = (
+            "storage", "name", "server_url", "cohort_version_id", "evaluators", "tool_policy",
+            "allowed_changes", "allowed_models", "required_consecutive_greens", "max_attempts",
+            "budget_usd", "agent_version", "baseline_model", "baseline_estimate_usd", "hypothesis",
+        )
+        cfg["_settings"] = {key: cfg[key] for key in settings_fields if key in cfg}
+        cfg["_hash"] = digest(cfg["_settings"])
+    else:
+        cfg["_hash"] = digest(cfg)
     cfg["_project"] = project_root.resolve() if project_root is not None else path.resolve().parent
     if not cfg["_project"].is_dir():
         raise SystemExit("--project-root must point to the agent project directory.")
@@ -149,11 +279,18 @@ def kitaru(cfg: dict, *args: str, check: bool = True) -> dict:
     env = dict(os.environ, KITARU_NON_INTERACTIVE="1")
     env.setdefault("KITARU_ACTIVE_SKILL", "evalve-loop")
     target = ["--server", cfg["server_url"]] if cfg.get("server_url") else []
+    # A submission must finish within the recovery margin and lease.
+    write = args[:3] == ("experiment", "run", "start") or args[:2] in {
+        ("experiment", "create"), ("experiment", "update"),
+    }
     try:
         proc = subprocess.run(
             [cfg["kitaru"], *target, *args, "-o", "json", "--no-browser"],
             cwd=cfg["_project"], env=env, capture_output=True, text=True,
+            timeout=45 if write and "_backend" in cfg else None,
         )
+    except subprocess.TimeoutExpired:
+        raise SystemExit("Kitaru did not confirm the operation. Retry from the saved loop state.") from None
     except OSError as exc:
         raise SystemExit(f"Could not start Kitaru: {exc}") from None
     data = None
@@ -191,17 +328,26 @@ def paged(cfg: dict, *args: str):
 
 
 def load_state(cfg: dict) -> dict:
-    path = cfg["_dir"] / "state.json"
-    if not path.is_file():
-        raise SystemExit("Run preflight before starting the loop.")
-    state = read_json(path)
+    if store := cfg.get("_backend"):
+        snapshot = store.load()
+        if snapshot is None:
+            raise SystemExit("Run preflight before starting the loop.")
+        state = snapshot["document"]["state"]
+    else:
+        path = cfg["_dir"] / "state.json"
+        if not path.is_file():
+            raise SystemExit("Run preflight before starting the loop.")
+        state = read_json(path)
     if state["config_hash"] != cfg["_hash"]:
         raise SystemExit("The config changed after preflight. Restore it or use a new loop name.")
     return state
 
 
 def save_state(cfg: dict, state: dict) -> None:
-    write_json(cfg["_dir"] / "state.json", state)
+    if store := cfg.get("_backend"):
+        store.save(state)
+    else:
+        write_json(cfg["_dir"] / "state.json", state)
 
 
 def resolve_agent_version(cfg: dict, agent_id: str, members: list[dict]) -> tuple[str, dict]:
@@ -240,7 +386,9 @@ def evaluator_specs(cfg: dict, agent_id: str) -> list[dict]:
 
 
 def preflight(cfg: dict, _args) -> dict:
-    if (cfg["_dir"] / "state.json").exists():
+    store = cfg.get("_backend")
+    exists = store.load() is not None if store else (cfg["_dir"] / "state.json").exists()
+    if exists:
         state = load_state(cfg)
         return state["preflight"]
     status = item(cfg, "status")
@@ -289,6 +437,9 @@ def preflight(cfg: dict, _args) -> dict:
         "baseline_prompt": (cfg["_project"] / baseline_prompt).read_text(encoding="utf-8") if baseline_prompt else None,
         "laps": [],
     }
+    if store:
+        store.snapshot = store.call("POST", body={"settings": cfg["_settings"], "state": state})
+        return store.snapshot["document"]["state"]["preflight"]
     save_state(cfg, state)
     return checked
 
@@ -400,6 +551,8 @@ def ensure_experiment(cfg: dict, state: dict, lap: dict) -> str:
     if response.get("ok"):
         experiment = response["item"]
     elif not lap["experiment_id"] and error.get("kind") == "not_found":
+        if "_backend" in cfg:
+            save_state(cfg, state)
         args = ["experiment", "create", name, "--agent", state["preflight"]["agent_id"],
                 "--description", description(cfg, state, lap), "--tool-policy", compact(cfg["tool_policy"]),
                 "--idempotency-key", f"evalve-{state['loop_id']}-lap-{lap['number']}"]
@@ -448,6 +601,7 @@ def start(cfg: dict, args) -> dict:
             or digest({"run_spec": version.get("run_spec"), "capabilities": version.get("capabilities")}) != state["run_spec_hash"]):
         raise SystemExit("The pinned agent run spec changed after preflight.")
 
+    store = cfg.get("_backend")
     if action == "resume_start":
         if requested_change or args.estimate_usd is not None:
             raise SystemExit("Resume the pending submission with plain start. Its configuration is already saved.")
@@ -497,6 +651,9 @@ def start(cfg: dict, args) -> dict:
             raise SystemExit("Resolve the cost of one full-cohort replay and supply start --estimate-usd USD.")
         if dollars(step["accounted_cost_usd"]) + estimate > dollars(cfg["budget_usd"]):
             state["budget_stop"] = f"The next replay was estimated at ${estimate} and would exceed the budget."
+            if store:
+                save_result(cfg, state)
+                return decide(cfg, state) | flush_publish(cfg, state)
             save_state(cfg, state)
             return decide(cfg, state)
 
@@ -509,12 +666,34 @@ def start(cfg: dict, args) -> dict:
         lap["attempts"].append(attempt)
         save_state(cfg, state)
 
-    lap["experiment_id"] = ensure_experiment(cfg, state, lap)
-    save_state(cfg, state)
+    if store and attempt.get("submission"):
+        save_state(cfg, state)
+        elapsed = store.now() - datetime.fromisoformat(attempt["submission"]["started_at"])
+        # Kitaru does not expose the idempotency key on a run. Similar runs
+        # are useful for investigation, but they do not prove acceptance.
+        if elapsed < timedelta(0) or elapsed >= timedelta(minutes=14):
+            matches = [
+                run["id"] for run in paged(cfg, "experiment", "run", "list", "--filter", compact(
+                    {"field": "experiment_id", "op": "eq", "value": lap["experiment_id"]}
+                ))
+                if run["cohort_version_id"] == cfg["cohort_version_id"]
+                and run["agent_version_id"] == state["preflight"]["agent_version_id"]
+            ]
+            return step | {
+                "action": "paused_submission", "matching_run_ids": matches,
+                "reason": "The safe retry window expired. Verify the original submission before proceeding.",
+            }
+    else:
+        lap["experiment_id"] = ensure_experiment(cfg, state, lap)
+    key = f"evalve-{state['loop_id']}-lap-{lap['number']}-run-{attempt['number']}"
+    if not store or not attempt.get("submission"):
+        if store:
+            attempt["submission"] = {"key": key, "started_at": store.now().isoformat()}
+        save_state(cfg, state)
     response = item(
         cfg, "experiment", "run", "start", lap["experiment_id"], "--cohort-version", cfg["cohort_version_id"],
         "--agent", ref, "--baseline-evaluation-mode", "none",
-        "--idempotency-key", f"evalve-{state['loop_id']}-lap-{lap['number']}-run-{attempt['number']}",
+        "--idempotency-key", attempt["submission"]["key"] if store else key,
     )
     run = response.get("run") or response
     attempt["run_id"] = run["id"]
@@ -633,6 +812,8 @@ def publish(cfg: dict, state: dict) -> None:
     lines = [line for line in original.splitlines() if not line.startswith(RESULT_PREFIX)]
     updated = "\n".join([*lines, RESULT_PREFIX + compact(result_metadata(cfg, state))])
     if updated != original:
+        if "_backend" in cfg:
+            save_state(cfg, state)
         item(cfg, "experiment", "update", baseline["experiment_id"], "--description", updated)
 
 
@@ -649,21 +830,27 @@ def collect(cfg: dict, args) -> dict:
         raise SystemExit("This run ID does not belong to the loop.")
 
     path = cfg["_dir"] / f"lap-{lap['number']}-run-{attempt['number']}.json"
+    store = cfg.get("_backend")
     if attempt["result"] is None:
         run = item(cfg, "experiment", "run", "get", args.run_id)
         if run["status"] not in TERMINAL_STATUSES:
             raise SystemExit("The run is still in progress. Watch it before collecting.")
         result = collect_result(cfg, state, run)
-        write_json(path, result)
         attempt["result"] = {key: value for key, value in result.items() if key != "rows"}
-        save_state(cfg, state)
+        if store:
+            store.snapshot["document"]["evidence"][args.run_id] = result
+            save_result(cfg, state)
+        else:
+            write_json(path, result)
+            save_state(cfg, state)
+    if store:
+        return {**attempt["result"], "evidence": store.snapshot["document"]["evidence"][args.run_id],
+                "next": decide(cfg, state), **flush_publish(cfg, state)}
     publish(cfg, state)
     return {**attempt["result"], "evidence": str(path), "next": decide(cfg, state)}
 
 
-def report(cfg: dict, _args) -> dict:
-    state = load_state(cfg)
-    result = result_metadata(cfg, state)
+def render_report(cfg: dict, state: dict, result: dict) -> str:
     status = {
         "stop_success": f"Lap {result['winner_lap']} reached the green streak.",
         "stop_attempt_cap": "The total replay attempt cap was reached.",
@@ -703,20 +890,90 @@ def report(cfg: dict, _args) -> dict:
         lines += ["", f"Accounted spend **${result['accounted_cost_usd']}** includes estimates where replay costs were missing."]
     lines += ["", "The cost check runs between replays and uses Kitaru's recorded agent replay costs. "
               "See the JSON evidence for per-session results and evaluator explanations."]
+    return "\n".join(lines) + "\n"
+
+
+def save_result(cfg: dict, state: dict):
+    store = cfg["_backend"]
+    document = store.snapshot["document"]
+    document["result"] = result_metadata(cfg, state)
+    document["report"] = render_report(cfg, state, document["result"])
+    document["pending_publish"] = True
+    save_state(cfg, state)
+
+
+def flush_publish(cfg: dict, state: dict) -> dict:
+    store = cfg["_backend"]
+    document = store.snapshot["document"]
+    if not document["pending_publish"]:
+        return {}
+    # Fence a stale process before touching Kitaru and keep the marker set
+    # until Kitaru confirms the exact desired description.
+    store.save(state)
+    try:
+        publish(cfg, state)
+    except SystemExit:
+        return {"pending_publish": True, "publish_note": "Evidence was saved. Retry publishing with next."}
+    store.snapshot["document"]["pending_publish"] = False
+    store.save(state)
+    return {"pending_publish": False}
+
+
+def next_action(cfg: dict, _args) -> dict:
+    state = load_state(cfg)
+    store = cfg.get("_backend")
+    step = decide(cfg, state)
+    if store and store.snapshot["document"]["pending_publish"]:
+        try:
+            with store.lease():
+                state = load_state(cfg)
+                return decide(cfg, state) | flush_publish(cfg, state)
+        except BackendError as exc:
+            if exc.status not in (403, 409):
+                raise
+        return step | {"pending_publish": True}
+    return step
+
+
+def report(cfg: dict, _args) -> dict:
+    state = load_state(cfg)
+    result = result_metadata(cfg, state)
+    if store := cfg.get("_backend"):
+        document = store.snapshot["document"]
+        saved_report = document["report"] if document["result"] == result else None
+        return {**result, "report": saved_report or render_report(cfg, state, result),
+                "pending_publish": document["pending_publish"]}
     path = cfg["_dir"] / "results.md"
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.write_text(render_report(cfg, state, result), encoding="utf-8")
     write_json(cfg["_dir"] / "results.json", result)
     publish(cfg, state)
     return {**result, "report": str(path)}
 
 
+def evidence(cfg: dict, args) -> dict:
+    state = load_state(cfg)
+    if store := cfg.get("_backend"):
+        result = store.snapshot["document"]["evidence"].get(args.run_id)
+        if result is not None:
+            return result
+    else:
+        for lap in state["laps"]:
+            for attempt in lap["attempts"]:
+                if attempt["run_id"] == args.run_id and attempt["result"] is not None:
+                    return read_json(cfg["_dir"] / f"lap-{lap['number']}-run-{attempt['number']}.json")
+    raise SystemExit("No collected evidence was found for this run.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("evalve-loop.json"))
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--config", type=Path)
+    inputs.add_argument("--resume", metavar="LOOP_SLUG", help="Load the shared settings for an existing loop.")
+    parser.add_argument("--server", help="Evalve server URL for --resume.")
     parser.add_argument("--project-root", type=Path, help="Agent project directory when the config lives elsewhere.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("preflight").set_defaults(handler=preflight)
-    commands.add_parser("next").set_defaults(handler=lambda cfg, _: decide(cfg, load_state(cfg)))
+    commands.add_parser("next").set_defaults(handler=next_action)
     runner = commands.add_parser("start", help="Start the next replay or resume a pending submission.")
     change = runner.add_mutually_exclusive_group()
     change.add_argument("--prompt-file", type=Path)
@@ -733,8 +990,45 @@ def main() -> None:
     collector.add_argument("run_id")
     collector.set_defaults(handler=collect)
     commands.add_parser("report").set_defaults(handler=report)
+    reader = commands.add_parser("evidence", help="Read collected evidence without advancing the loop.")
+    reader.add_argument("run_id")
+    reader.set_defaults(handler=evidence)
     args = parser.parse_args()
-    cfg = load_config(args.config, args.project_root)
+    try:
+        result = dispatch(args, parser)
+    except BackendError as exc:
+        raise SystemExit(str(exc)) from None
+    print(json.dumps(result, indent=2))
+
+
+def dispatch(args, parser):
+    if args.resume:
+        if not args.server:
+            parser.error("--resume requires --server")
+        store = BackendStore(args.server, args.resume)
+        snapshot = store.load()
+        if snapshot is None:
+            raise SystemExit("The requested loop does not exist on this server.")
+        cfg = validate_config(snapshot["settings"], Path.cwd() / "evalve-loop.json", args.project_root)
+        cfg["_backend"] = store
+        cfg["server_url"] = store.server
+    else:
+        if args.server:
+            parser.error("--server is used with --resume; set server_url in new loop settings")
+        cfg = load_config(args.config or Path("evalve-loop.json"), args.project_root)
+        if cfg.get("storage") == "backend":
+            cfg["_backend"] = BackendStore(cfg["server_url"], cfg["_slug"])
+    if store := cfg.get("_backend"):
+        if args.command in ("start", "collect"):
+            with store.lease():
+                if args.command == "start":
+                    state = load_state(cfg)
+                    if store.snapshot["document"]["pending_publish"]:
+                        pending = flush_publish(cfg, state)
+                        if pending["pending_publish"]:
+                            return decide(cfg, state) | pending
+                return args.handler(cfg, args)
+        return args.handler(cfg, args)
     if args.command == "watch":
         result = args.handler(cfg, args)
     else:
@@ -745,7 +1039,7 @@ def main() -> None:
             except BlockingIOError:
                 raise SystemExit("Another command is updating this loop. Try again when it finishes.") from None
             result = args.handler(cfg, args)
-    print(json.dumps(result, indent=2))
+    return result
 
 
 if __name__ == "__main__":

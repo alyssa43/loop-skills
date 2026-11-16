@@ -379,5 +379,138 @@ class PublishedResultTest(RunnerTest):
         self.assertEqual((report["status"], report["winner_lap"]), ("stop_success", 0))
 
 
+
+
+class SharedRunnerTest(RunnerTest):
+    """Exercise recovery from a second runner with no copy of local loop state."""
+
+    def setUp(self):
+        super().setUp()
+        self.saved = None
+        self.lease = None
+        self.account = "starter"
+        self.clock = loop.datetime.fromisoformat("2026-01-01T10:00:00+00:00")
+        self.fail_publish = False
+        api = patch.object(loop.BackendStore, "call", autospec=True, side_effect=self.backend_call)
+        api.start()
+        self.addCleanup(api.stop)
+        self.second = self.project / "second-checkout"
+        self.second.mkdir()
+
+    def backend_call(self, _store, method, suffix="", body=None):
+        copy = lambda payload: json.loads(json.dumps(payload))
+        if method == "GET":
+            if self.saved is None:
+                raise loop.BackendError(404, "Not found")
+            return copy(self.saved)
+        if method == "POST" and not suffix:
+            self.saved = {"settings": copy(body["settings"]), "starter_id": self.account, "revision": 0,
+                          "document": {"state": copy(body["state"]), "pending_publish": False,
+                                       "report": None, "result": None, "evidence": {}}}
+            return copy(self.saved)
+        if self.account != self.saved["starter_id"]:
+            raise loop.BackendError(403, "Only the starter can advance this loop.")
+        if method == "POST" and suffix == "/lease":
+            self.assertIsNone(self.lease)
+            self.lease = "lease-token"
+            return {"token": self.lease, "server_time": self.clock.isoformat()}
+        if method == "POST" and suffix == "/lease/release":
+            self.assertEqual(self.lease, body["token"])
+            self.lease = None
+            return None
+        if method == "PUT":
+            self.assertEqual(self.lease, body["token"])
+            self.assertEqual(self.saved["revision"], body["revision"])
+            self.saved["revision"] += 1
+            self.saved["document"] = copy(body["document"])
+            return copy(self.saved) | {"server_time": self.clock.isoformat()}
+        self.fail(f"Unexpected backend call: {method} {suffix}")
+
+    def fake_kitaru(self, cfg, *args, check=True):
+        if args[:2] == ("experiment", "update") and self.fail_publish:
+            raise SystemExit("Simulated Kitaru outage")
+        if args[:3] == ("experiment", "run", "list"):
+            return {"items": list(self.runs_by_key.values())}
+        response = super().fake_kitaru(cfg, *args, check=check)
+        if args[:3] == ("experiment", "run", "start"):
+            response["item"]["run"].update(cohort_version_id=COHORT_VERSION, agent_version_id=AGENT_VERSION["id"])
+        return response
+
+    def preflight(self, **limits):
+        from contextlib import ExitStack
+        stack = self.enterContext(ExitStack())
+        stack.enter_context(patch.dict(os.environ, {"KITARU_API_URL": SERVER}))
+        create_local = loop.load_config
+        with patch.object(loop, "load_config", side_effect=lambda *a: self.attach_store(create_local(*a))):
+            super().preflight(storage="backend", **limits)
+
+    @staticmethod
+    def attach_store(config):
+        config["_backend"] = loop.BackendStore(config["server_url"], config["_slug"])
+        return config
+
+    def resume(self, handler, args=None, command=None, server=SERVER):
+        return loop.dispatch(Namespace(
+            resume="test-loop", server=server, project_root=self.second, handler=handler, command=command,
+            **vars(args or Namespace()),
+        ), loop.argparse.ArgumentParser())
+
+    def test_lost_response_is_recovered_on_a_second_machine_with_same_key(self):
+        self.preflight()
+        self.lose_response = True
+        with self.assertRaisesRegex(SystemExit, "lost submission response"):
+            self.resume(loop.start, START, "start")
+        self.assertEqual(self.resume(loop.start, START, "start")["run_id"], "run-1")
+        self.assertEqual(self.submitted_keys, [self.submitted_keys[0]] * 2)
+        self.assertEqual(len(self.runs_by_key), 1)
+        self.assertEqual(list(self.second.iterdir()), [])
+        self.assertFalse((self.config["_dir"] / "state.json").exists())
+
+    def test_expired_replay_never_resubmits_even_with_a_similar_existing_run(self):
+        self.preflight()
+        self.lose_response = True
+        with self.assertRaisesRegex(SystemExit, "lost submission response"):
+            self.resume(loop.start, START, "start")
+        self.runs_by_key[self.submitted_keys[0]].update(
+            cohort_version_id=COHORT_VERSION, agent_version_id=AGENT_VERSION["id"],
+        )
+        self.clock += loop.timedelta(minutes=15)
+        step = self.resume(loop.start, START, "start")
+        self.assertEqual((step["action"], step["matching_run_ids"]), ("paused_submission", ["run-1"]))
+        self.assertEqual(len(self.submitted_keys), 1)
+        self.runs_by_key.clear()
+        step = self.resume(loop.start, START, "start")
+        self.assertEqual((step["action"], step["matching_run_ids"]), ("paused_submission", []))
+        self.assertEqual(len(self.submitted_keys), 1)
+
+    def test_publish_failure_keeps_evidence_and_retries_only_for_starter(self):
+        self.preflight(required_consecutive_greens=1)
+        self.passed = True
+        run_id = self.resume(loop.start, START, "start")["run_id"]
+        self.fail_publish = True
+        collected = self.resume(loop.collect, Namespace(run_id=run_id), "collect")
+        self.assertTrue(collected["pending_publish"])
+        self.assertFalse(self.published(loop.RESULT_PREFIX))
+        self.account = "teammate"
+        self.assertEqual(self.resume(loop.evidence, Namespace(run_id=run_id)), collected["evidence"])
+        self.assertEqual(self.resume(loop.report)["status"], "stop_success")
+        self.fail_publish = False
+        self.assertTrue(self.resume(loop.next_action)["pending_publish"])
+        with self.assertRaisesRegex(loop.BackendError, "Only the starter"):
+            self.resume(loop.start, START, "start")
+        self.account = "starter"
+        self.assertFalse(self.resume(loop.next_action)["pending_publish"])
+        self.assertEqual(self.published(loop.RESULT_PREFIX)["status"], "stop_success")
+        self.assertEqual(len(self.submitted_keys), 1)
+
+    def test_restored_host_is_readable_but_cannot_advance(self):
+        self.preflight()
+        restored = "https://restored.example.test"
+        self.assertEqual(self.resume(loop.next_action, server=restored)["action"], "start_baseline")
+        with self.assertRaisesRegex(loop.BackendError, "original server address"):
+            self.resume(loop.start, START, "start", server=restored)
+        self.assertEqual(self.submitted_keys, [])
+
+
 if __name__ == "__main__":
     unittest.main()

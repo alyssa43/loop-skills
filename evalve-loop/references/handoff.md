@@ -89,3 +89,31 @@ Experiments use `<slug>-round-N`. The description starts with `Round N: <change>
 The runner writes an `Evalve result: ` JSON line on lap 0 after collecting a run and when generating the report. This is the authoritative snapshot of the runner's decision. It has `schema_version`, `loop_id`, `status`, nullable `winner_lap` and `baseline_model`, total `attempts`, `recorded_cost_usd` and `accounted_cost_usd` as decimal strings, nullable `reason`, and `laps`. Status values are `running`, `stop_success`, `stop_attempt_cap`, and `stop_budget`. Each lap includes `lap`, `change`, `experiment_id`, `attempts`, `green`, `red`, `incomplete`, `green_streak`, and `runs`. Each run includes `run_id`, `outcome`, `passed`, `failed`, and `unscored`. The outcome is `green`, `red`, or `incomplete`. Read live progress from Kitaru's experiment-run statuses. If the budget blocks the very first submission, the report is local because there is no experiment to publish to.
 
 Use the winning experiment's `override` to display the proposed change. Local evidence includes `results.json` with the same result object, `results.md` with the report and available diff, and `lap-N-run-K.json` with case outcomes, replay and result-session IDs, evaluator explanations, and replies. Link to experiments and replays using their IDs.
+
+### Shared storage pilot
+
+On an Evalve deployment that has the loop storage routes, set `"storage": "backend"`
+in the new loop's config and set `server_url` to the deployment's HTTPS origin. Run
+the updated script with a Python environment that includes the Kitaru SDK. Sign
+in to that same origin with `kitaru login`. If using a process credential, bind
+it to that origin with `KITARU_API_URL`. Keep credentials out of the config.
+
+Preflight records the starter's Kitaru account and the shared settings. Another
+checkout can read or resume using the loop slug and server without a copy of
+the original config or evidence files:
+
+```sh
+python3 /path/to/scripts/loop.py --resume test-loop --server https://kitaru.example.com next
+```
+
+Run commands from the agent project as before. Use the starter's account to
+submit or collect. Use `evidence RUN_ID` to read a collected run and `report` to
+read the report. If publishing to Kitaru fails, the evidence remains available
+in Evalve; the starter can run `next` to retry the publish.
+
+If Kitaru didn't confirm a submission, retry promptly with plain `start` from
+the saved loop. The retry reuses the original submission key. After the safe
+retry window, the runner pauses and displays matching Kitaru run IDs for
+investigation. It will not submit again or assume any match belongs to that
+attempt. A restored loop is readable at its new address; use the original
+address to advance it.
