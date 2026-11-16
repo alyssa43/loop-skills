@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "evalve-loop-mcp"
+version = "0.1.0"
+description = "Local MCP tools for running shared Evalve loops"
+requires-python = ">=3.11"
+dependencies = [
+    "kitaru[cli]==0.27.2",
+    "mcp==2.2.0",
+]
+
+[project.scripts]
+evalve-loop-mcp = "evalve_loop_mcp:main"
+
+[tool.hatch.build.targets.wheel.force-include]
+"scripts/evalve_mcp.py" = "evalve_loop_mcp.py"
+"scripts/loop.py" = "evalve_loop_core.py"

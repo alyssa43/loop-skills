@@ -117,3 +117,22 @@ retry window, the runner pauses and displays matching Kitaru run IDs for
 investigation. It will not submit again or assume any match belongs to that
 attempt. A restored loop is readable at its new address; use the original
 address to advance it.
+
+### Local MCP pilot
+
+For a source checkout containing this pilot, start the local server with the
+deployment origin and the agent project's root:
+
+```sh
+uv run --project /path/to/loop-skills/evalve-loop evalve-loop-mcp \
+  --server https://kitaru.example.com --project-root /path/to/agent-project
+```
+
+Use that executable and its arguments in the MCP client's stdio configuration.
+Sign in once with `kitaru login https://kitaru.example.com`. The service uses
+that Kitaru login and never needs a credential in the dashboard prompt or MCP
+arguments. For an existing shared loop, call `loop_next` with its slug. For a
+new loop, pass the resolved settings to `loop_preflight` before starting any
+replay. Use `loop_start`, `loop_watch`, `loop_collect`, `loop_evidence`, and
+`loop_report` to advance and review it. A candidate prompt file is resolved
+inside the configured agent project.

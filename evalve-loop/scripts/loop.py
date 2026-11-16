@@ -470,6 +470,17 @@ def preflight(cfg: dict, _args) -> dict:
         "laps": [],
     }
     if store:
+        # Keep an existing downloaded loop under its original runner. An
+        # experiment with this name has no shared identity we can assume.
+        control = kitaru(cfg, "experiment", "get", f"{cfg['_slug']}-round-0", check=False)
+        if control.get("ok"):
+            # Another starter session may have completed preflight between
+            # our initial read and this check.
+            if store.load(refresh=True) is not None:
+                return load_state(cfg)["preflight"]
+            raise SystemExit("A Kitaru experiment already uses this loop name. Continue it with its original runner or choose a new name.")
+        if (control.get("error") or {}).get("kind") != "not_found":
+            raise SystemExit("Could not verify whether this loop name is free on Kitaru.")
         store.snapshot = store.call("POST", body={"settings": cfg["_settings"], "state": state})
         return store.snapshot["document"]["state"]["preflight"]
     save_state(cfg, state)
@@ -736,10 +747,14 @@ def start(cfg: dict, args) -> dict:
 
 def watch(cfg: dict, args) -> dict:
     data = kitaru(cfg, "experiment", "run", "watch", args.run_id, "--timeout", str(args.timeout), check=False)
-    receipt = data.get("item") or {}
+    error = data.get("error") or {}
+    # Kitaru puts failed and canceled runs in the error receipt.
+    receipt = data.get("item") or (error.get("details") or {}).get("receipt") or {}
     run = receipt.get("run") or receipt
-    return {"run_id": args.run_id, "status": run.get("status"), "terminal": bool(receipt.get("terminal")),
-            "error": run.get("error") or (data.get("error") or {}).get("message")}
+    status = run.get("status")
+    return {"run_id": args.run_id, "status": status,
+            "terminal": bool(receipt.get("terminal")) or status in TERMINAL_STATUSES,
+            "error": run.get("error") or error.get("message")}
 
 
 def collect_result(cfg: dict, state: dict, run: dict) -> dict:

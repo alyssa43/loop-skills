@@ -197,6 +197,15 @@ class BaselineTest(RunnerTest):
         self.assertEqual(loop.decide(self.config, settled)["attempts"], 1)
         self.assertEqual(loop.decide(self.config, settled)["action"], "collect")
 
+    def test_watch_returns_failed_run_as_terminal(self):
+        response = {"ok": False, "error": {"kind": "remote_failed", "details": {"receipt": {
+            "run": {"id": "run-1", "status": "failed", "error": "worker failed"},
+            "terminal": True,
+        }}}}
+        with patch.object(loop, "kitaru", return_value=response):
+            result = loop.watch({}, Namespace(run_id="run-1", timeout=15))
+        self.assertEqual(result, {"run_id": "run-1", "status": "failed", "terminal": True, "error": "worker failed"})
+
     def test_baseline_change_flags_are_refused(self):
         self.preflight()
         self.replay(False, "red", "replay")
