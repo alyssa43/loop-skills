@@ -84,9 +84,37 @@ class BackendStore:
         self.snapshot = None
         self.token = None
         self.server_time = None
-        if os.environ.get("KITARU_API_KEY") or os.environ.get("KITARU_API_TOKEN"):
-            if os.environ.get("KITARU_API_URL", "").rstrip("/") != self.server:
-                raise SystemExit("Bind the process credential to this server with KITARU_API_URL, or use kitaru login.")
+        self.credential = os.environ.get("KITARU_API_KEY")
+        if os.environ.get("KITARU_API_TOKEN"):
+            raise SystemExit("Run the shared loop with a Kitaru login or API key, outside a worker task.")
+        if self.credential and os.environ.get("KITARU_API_URL", "").rstrip("/") != self.server:
+            raise SystemExit("Bind the process credential to this server with KITARU_API_URL, or use kitaru login.")
+
+    def resolve_credential(self):
+        if self.credential:
+            return self.credential
+        from kitaru.client import KitaruAPIClient
+        from kitaru.client.credential_store import CredentialStore
+
+        store = CredentialStore()
+        credentials = store.get(self.server)
+        if credentials is None:
+            raise BackendError(401, "Sign in to the selected Kitaru server and try again.")
+        if credentials.server_api_key:
+            self.credential = credentials.server_api_key
+        else:
+            async def refresh():
+                async with KitaruAPIClient(base_url=self.server, credential_store=store, retries=0) as client:
+                    await client.accounts.get_current()
+
+            token = store.get_token(self.server)
+            if token is None:
+                asyncio.run(refresh())
+                token = store.get_token(self.server)
+            if token is None:
+                raise BackendError(401, "Sign in to the selected Kitaru server and try again.")
+            self.credential = token.access_token
+        return self.credential
 
     def call(self, method: str, suffix="", body=None):
         try:
@@ -96,13 +124,13 @@ class BackendStore:
         except ImportError:
             raise SystemExit("Run this runner with the Python environment that has the Kitaru SDK installed.") from None
 
-        async def request():
-            async with KitaruAPIClient(base_url=self.server, timeout=15.0, retries=0) as client:
+        async def request(credential):
+            async with KitaruAPIClient(base_url=self.server, api_key=credential, timeout=15.0, retries=0) as client:
                 response = await client.request(method, self.path + suffix, json=body)
                 return response.json() if response.status_code != 204 else None
 
         try:
-            return asyncio.run(request())
+            return asyncio.run(request(self.resolve_credential()))
         except APIError as exc:
             hints = {
                 401: "Sign in to the selected Kitaru server and try again.",
@@ -278,6 +306,10 @@ def validate_config(cfg, path: Path, project_root: Path | None) -> dict:
 def kitaru(cfg: dict, *args: str, check: bool = True) -> dict:
     env = dict(os.environ, KITARU_NON_INTERACTIVE="1")
     env.setdefault("KITARU_ACTIVE_SKILL", "evalve-loop")
+    if store := cfg.get("_backend"):
+        # Kitaru and Evalve must see the same account for this command.
+        env["KITARU_API_KEY"] = store.resolve_credential()
+        env["KITARU_API_URL"] = store.server
     target = ["--server", cfg["server_url"]] if cfg.get("server_url") else []
     # A submission must finish within the recovery margin and lease.
     write = args[:3] == ("experiment", "run", "start") or args[:2] in {
